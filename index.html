@@ -1,0 +1,124 @@
+async function callGeminiVision(imagesBase64Array, modeLabel) {
+  const apiKey = document.getElementById("geminiApiKey").value.trim();
+  const resultBox = document.getElementById("aiAnalysisResult");
+  const saveBtn = document.getElementById("saveReportToGkBtn");
+  const gkName = document.getElementById("gkName").value.trim() || "le gardien";
+  const levelSelect = document.getElementById("levelSelect");
+  const levelText = levelSelect.options[levelSelect.selectedIndex]?.text || "Non précisé";
+
+  const showError = (message) => {
+    resultBox.style.display = "block";
+    resultBox.style.borderLeftColor = "#e53e3e";
+    resultBox.innerText = `❌ ${message}`;
+    saveBtn.style.display = "none";
+  };
+
+  if (!apiKey) {
+    showError("Clé API Gemini manquante. Renseigne-la en haut de l'onglet.");
+    return;
+  }
+
+  if (!Array.isArray(imagesBase64Array) || imagesBase64Array.length === 0) {
+    showError("Aucune image valide à analyser. Capture au moins un instant clé.");
+    return;
+  }
+
+  resultBox.style.display = "block";
+  resultBox.style.borderLeftColor = "#00ff66";
+  resultBox.innerText = "⏳ Analyse biomécanique et technique par Gemini (3.5 Flash-Lite) en cours...";
+  saveBtn.style.display = "none";
+
+  const promptText = `Tu es un entraîneur expert des gardiens de but de football à l'Académie AGBB (Beuvry).
+Analyse ${modeLabel} pour le gardien "${gkName}" (Catégorie : ${levelText}).
+Prends en compte les éventuels tracés tactiques ou repères squelettiques dessinés sur l'image.
+Structure ta réponse de manière claire, concrète et directement exploitable sur le terrain :
+1. Positionnement & Appuis (ancrage au sol, largeur des appuis, centre de gravité, flexion genoux/bassin).
+2. Placement du haut du corps & Mains (alignement buste, ouverture des mains, prise d'information).
+3. Dynamique du geste (qualité de la poussée, fermeture d'angle ou attaque du ballon).
+4. Points forts observés.
+5. Axes de correction prioritaires & Exercice correctif recommandé pour la prochaine séance.`;
+
+  const parts = [{ text: promptText }];
+  for (const dataUrl of imagesBase64Array) {
+    if (typeof dataUrl !== "string" || !dataUrl.includes(",")) continue;
+    const [header, base64Clean] = dataUrl.split(",");
+    const mimeMatch = header.match(/data:(.*?);base64/);
+    parts.push({
+      inline_data: {
+        mime_type: mimeMatch ? mimeMatch[1] : "image/jpeg",
+        data: base64Clean
+      }
+    });
+  }
+
+  if (parts.length === 1) {
+    showError("Format d'image invalide pour l'envoi à l'API Gemini.");
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30000);
+  const endpoint =
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+
+  try {
+    const response = await fetch(`${endpoint}?key=${encodeURIComponent(apiKey)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{ parts }]
+      })
+    });
+
+    const rawText = await response.text();
+    let payload = null;
+    try {
+      payload = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      payload = null;
+    }
+
+    if (!response.ok) {
+      const apiMessage = payload?.error?.message || rawText || response.statusText;
+      const statusCode = payload?.error?.code || response.status;
+
+      if (response.status === 400) {
+        throw new Error(`Requête invalide (400) : ${apiMessage}`);
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw new Error(`Clé API refusée ou droits insuffisants (${statusCode}) : ${apiMessage}`);
+      }
+      if (response.status === 404) {
+        throw new Error(`Modèle introuvable (404) : ${apiMessage}`);
+      }
+      if (response.status === 429) {
+        throw new Error(`Quota dépassé (429). Réessaie dans quelques instants.`);
+      }
+      throw new Error(`Erreur API Gemini (${statusCode}) : ${apiMessage}`);
+    }
+
+    const candidate = payload?.candidates?.[0];
+    const reply = candidate?.content?.parts
+      ?.map((part) => part?.text || "")
+      .join("")
+      .trim();
+
+    if (!reply) {
+      const reason = candidate?.finishReason || "réponse vide";
+      throw new Error(`Analyse incomplète (${reason}). Essaie avec une autre capture.`);
+    }
+
+    lastAiReportText = reply;
+    resultBox.innerText = reply;
+    saveBtn.style.display = "block";
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      showError("Délai dépassé (30 s). Vérifie ta connexion ou réduis le nombre d'images.");
+    } else {
+      showError(err?.message || "Erreur inconnue lors de l'analyse Gemini.");
+    }
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
