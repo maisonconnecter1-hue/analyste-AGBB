@@ -1,6 +1,7 @@
-streamlit
-opencv-python-headless
-numpy
-Pillow
-streamlit-drawable-canvas
-google-genai
+streamlit>=1.38.0
+opencv-python-headless>=4.9.0
+numpy>=1.26.0
+Pillow>=10.0.0
+streamlit-drawable-canvas>=0.9.3
+mediapipe>=0.10.14
+google-genai>=1.0.0
