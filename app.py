@@ -1,350 +1,698 @@
 import csv
 import io
 import os
+import shutil
+import sqlite3
+import subprocess
 import tempfile
 from datetime import datetime
+from pathlib import Path
 
 import cv2
 import numpy as np
 import streamlit as st
-from google import genai
 from PIL import Image
-from streamlit_drawable_canvas import st_canvas
+
+try:
+    from streamlit_drawable_canvas import st_canvas
+
+    HAS_CANVAS = True
+except Exception:
+    st_canvas = None
+    HAS_CANVAS = False
+
+try:
+    import mediapipe as mp
+
+    HAS_MEDIAPIPE = True
+except Exception:
+    mp = None
+    HAS_MEDIAPIPE = False
+
+try:
+    from google import genai
+
+    HAS_GENAI = True
+except Exception:
+    genai = None
+    HAS_GENAI = False
 
 MODEL_ID = "gemini-3.5-flash-lite"
+DATA_DIR = Path(os.environ.get("AGBB_DATA_DIR", Path(__file__).resolve().parent / "data"))
+DB_PATH = DATA_DIR / "agbb_pro_local.sqlite"
+MAX_IMAGE_SIDE = 1280
 
 st.set_page_config(
-    page_title="AGBB PRO AI - Analyse Vidéo & Suivi Gardiens",
+    page_title="AGBB PRO AI — Analyste Local Gardien",
     page_icon="⚽",
     layout="wide",
 )
 
-if "suivi_gardiens" not in st.session_state:
-    st.session_state.suivi_gardiens = []
 
-st.title("⚽ AGBB PRO AI — Analyse Vidéo & Suivi Gardiens")
+# ---------------------------------------------------------------------------
+# BASE DE DONNÉES SQLITE LOCALE (GARDIENS / SÉANCES / CLIPS)
+# ---------------------------------------------------------------------------
+def init_db() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gardiens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nom TEXT NOT NULL UNIQUE,
+                categorie TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS seances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                gardien_id INTEGER NOT NULL,
+                date_seance TEXT NOT NULL,
+                atelier TEXT NOT NULL,
+                source_video TEXT NOT NULL,
+                note_educateur INTEGER NOT NULL,
+                observations TEXT NOT NULL,
+                FOREIGN KEY (gardien_id) REFERENCES gardiens(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                seance_id INTEGER NOT NULL,
+                type_analyse TEXT NOT NULL,
+                tag_atelier TEXT NOT NULL,
+                timestamps_sec TEXT NOT NULL,
+                angle_genoux_moy REAL,
+                symetrie_pct REAL,
+                score_biomeca REAL,
+                bilan_ia TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (seance_id) REFERENCES seances(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.commit()
 
-# Barre latérale : clé API + fiche gardien
-st.sidebar.header("⚙️ Configuration & Gardien")
-api_key = os.environ.get("GEMINI_API_KEY") or st.sidebar.text_input(
-    "Clé API Google Gemini :", type="password"
-)
-gardien_nom = st.sidebar.text_input("Nom du gardien", value="Gardien_1")
-categorie_gk = st.sidebar.selectbox(
-    "Catégorie",
-    ["U11 / U13", "U15 / U17", "U18 / Seniors", "Élite"],
-)
-note_educateur = st.sidebar.text_area(
-    "Notes éducateur (optionnel)",
-    placeholder="Ex. : appuis un peu larges, manque de poussée sur le côté fort...",
-)
+
+def upsert_gardien(nom: str, categorie: str) -> int:
+    init_db()
+    clean_nom = (nom or "Gardien_1").strip()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO gardiens (nom, categorie, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(nom) DO UPDATE SET categorie = excluded.categorie
+            """,
+            (clean_nom, categorie, now),
+        )
+        row = conn.execute("SELECT id FROM gardiens WHERE nom = ?", (clean_nom,)).fetchone()
+        conn.commit()
+        return int(row[0])
+
+
+def enregistrer_analyse_complete(
+    gardien_nom: str,
+    categorie: str,
+    atelier: str,
+    source_video: str,
+    note_educateur: int,
+    observations: str,
+    type_analyse: str,
+    timestamps_sec: str,
+    metrics: dict,
+    bilan_ia: str,
+) -> None:
+    gardien_id = upsert_gardien(gardien_nom, categorie)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO seances (gardien_id, date_seance, atelier, source_video, note_educateur, observations)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (gardien_id, now, atelier, source_video, int(note_educateur), observations.strip()),
+        )
+        seance_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO clips (
+                seance_id, type_analyse, tag_atelier, timestamps_sec,
+                angle_genoux_moy, symetrie_pct, score_biomeca, bilan_ia, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                seance_id,
+                type_analyse,
+                atelier,
+                timestamps_sec,
+                metrics.get("angle_moy"),
+                metrics.get("symetrie_pct"),
+                metrics.get("score_biomeca"),
+                bilan_ia.strip(),
+                now,
+            ),
+        )
+        conn.commit()
+
+
+def lister_gardiens() -> list[str]:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute("SELECT nom FROM gardiens ORDER BY nom ASC").fetchall()
+        return [r[0] for r in rows]
+
+
+def charger_historique(gardien_filtre: str = "Tous", recherche: str = "") -> list[dict]:
+    init_db()
+    sql = """
+        SELECT
+            c.id AS clip_id,
+            c.created_at,
+            g.nom AS gardien,
+            g.categorie,
+            s.atelier,
+            s.source_video,
+            s.note_educateur,
+            s.observations,
+            c.type_analyse,
+            c.timestamps_sec,
+            c.angle_genoux_moy,
+            c.symetrie_pct,
+            c.score_biomeca,
+            c.bilan_ia
+        FROM clips c
+        JOIN seances s ON c.seance_id = s.id
+        JOIN gardiens g ON s.gardien_id = g.id
+        WHERE 1=1
+    """
+    params: list[object] = []
+    if gardien_filtre and gardien_filtre != "Tous":
+        sql += " AND g.nom = ?"
+        params.append(gardien_filtre)
+    if recherche.strip():
+        sql += " AND (g.nom LIKE ? OR s.atelier LIKE ? OR s.observations LIKE ? OR c.bilan_ia LIKE ?)"
+        pat = f"%{recherche.strip()}%"
+        params.extend([pat, pat, pat, pat])
+    sql += " ORDER BY c.id DESC"
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def supprimer_clip(clip_id: int) -> None:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM clips WHERE id = ?", (int(clip_id),))
+        conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# PRÉ-TRAITEMENT VIDÉO (FFMPEG + OPENCV) & BIOMÉCANIQUE (MEDIAPIPE)
+# ---------------------------------------------------------------------------
+def normaliser_video_local(src_path: str) -> str:
+    """Normalise rotation/FPS via ffmpeg si disponible pour éviter les décalages mobiles."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return src_path
+    out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+    out_path = out_tmp.name
+    out_tmp.close()
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        src_path,
+        "-vf",
+        "fps=30,scale='min(1280,iw)':-2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-an",
+        out_path,
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        if res.returncode == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 0:
+            return out_path
+    except Exception:
+        pass
+    try:
+        os.remove(out_path)
+    except OSError:
+        pass
+    return src_path
+
+
+def get_video_meta(video_path: str) -> tuple[int, float]:
+    cap = cv2.VideoCapture(video_path)
+    try:
+        total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 1.0 or fps > 240.0:
+            fps = 30.0
+        return total, fps
+    finally:
+        cap.release()
+
+
+def extract_frame(video_path: str, frame_idx: int) -> Image.Image | None:
+    cap = cv2.VideoCapture(video_path)
+    try:
+        total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+        safe = max(0, min(frame_idx, total - 1))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, safe)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    finally:
+        cap.release()
+
+
+def _angle_3pts(a, b, c) -> float:
+    ba = np.array([a.x - b.x, a.y - b.y], dtype=np.float64)
+    bc = np.array([c.x - b.x, c.y - b.y], dtype=np.float64)
+    denom = (np.linalg.norm(ba) * np.linalg.norm(bc)) + 1e-8
+    cos_val = float(np.clip(np.dot(ba, bc) / denom, -1.0, 1.0))
+    return float(np.degrees(np.arccos(cos_val)))
+
+
+def analyser_biomecanique_image(img: Image.Image) -> tuple[Image.Image, dict]:
+    """Calcule angles genoux, symétrie d'appuis et score déterministe (sans LLM)."""
+    rgb = np.array(img.convert("RGB"))
+    h, w, _ = rgb.shape
+    metrics = {
+        "detecte": False,
+        "angle_g": None,
+        "angle_d": None,
+        "angle_moy": None,
+        "symetrie_pct": None,
+        "score_biomeca": None,
+    }
+    if not HAS_MEDIAPIPE or mp is None:
+        return img.convert("RGB"), metrics
+
+    pose = mp.solutions.pose.Pose(
+        static_image_mode=True,
+        model_complexity=1,
+        min_detection_confidence=0.5,
+    )
+    try:
+        res = pose.process(rgb)
+    finally:
+        pose.close()
+
+    if not res.pose_landmarks:
+        return img.convert("RGB"), metrics
+
+    lm = res.pose_landmarks.landmark
+    mp_draw = mp.solutions.drawing_utils
+    mp_pose = mp.solutions.pose
+    annotated = rgb.copy()
+    mp_draw.draw_landmarks(annotated, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
+
+    angle_g = _angle_3pts(lm[23], lm[25], lm[27])
+    angle_d = _angle_3pts(lm[24], lm[26], lm[28])
+    angle_moy = round((angle_g + angle_d) / 2.0, 1)
+
+    ecart_hanches_y = abs(lm[23].y - lm[24].y)
+    symetrie_pct = round(max(0.0, min(100.0, (1.0 - ecart_hanches_y * 4.0) * 100.0)), 1)
+
+    # Score déterministe : flexion cible autour de 125°-145° + symétrie du bassin
+    ecart_cible = abs(angle_moy - 135.0)
+    score_flex = max(0.0, 100.0 - ecart_cible * 1.6)
+    score_biomeca = round(0.65 * score_flex + 0.35 * symetrie_pct, 1)
+
+    metrics = {
+        "detecte": True,
+        "angle_g": round(angle_g, 1),
+        "angle_d": round(angle_d, 1),
+        "angle_moy": angle_moy,
+        "symetrie_pct": symetrie_pct,
+        "score_biomeca": score_biomeca,
+    }
+    return Image.fromarray(annotated), metrics
+
+
+def detecter_frame_flexion_max(video_path: str, sample_step: int = 3) -> int:
+    """Balaye la vidéo pour proposer l'instant de flexion maximale."""
+    if not HAS_MEDIAPIPE or mp is None:
+        total, _ = get_video_meta(video_path)
+        return int(total * 0.4)
+
+    cap = cv2.VideoCapture(video_path)
+    pose = mp.solutions.pose.Pose(static_image_mode=True, model_complexity=0, min_detection_confidence=0.5)
+    best_frame = 0
+    min_angle = 999.0
+    idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if idx % sample_step == 0:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                res = pose.process(rgb)
+                if res.pose_landmarks:
+                    lm = res.pose_landmarks.landmark
+                    ang = (_angle_3pts(lm[23], lm[25], lm[27]) + _angle_3pts(lm[24], lm[26], lm[28])) / 2.0
+                    if ang < min_angle:
+                        min_angle = ang
+                        best_frame = idx
+            idx += 1
+    finally:
+        pose.close()
+        cap.release()
+    return best_frame
+
+
+# ---------------------------------------------------------------------------
+# ANNOTATION & APPEL GEMINI (ANCRÉ AUX MÉTRIQUES)
+# ---------------------------------------------------------------------------
+def prepare_image_for_gemini(img: Image.Image) -> Image.Image:
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    longest = max(w, h)
+    if longest > MAX_IMAGE_SIDE:
+        scale = MAX_IMAGE_SIDE / float(longest)
+        rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+    return rgb
 
 
 def merge_canvas_with_image(base_img: Image.Image, canvas_result) -> Image.Image:
-    """Superpose le tracé du canevas sur l'image d'origine pour l'envoyer à l'IA."""
     base_rgba = base_img.convert("RGBA")
-    if canvas_result is not None and canvas_result.image_data is not None:
-        overlay_arr = np.clip(canvas_result.image_data, 0, 255).astype(np.uint8)
-        overlay_img = Image.fromarray(overlay_arr, mode="RGBA").resize(
-            base_rgba.size, Image.Resampling.LANCZOS
-        )
-        return Image.alpha_composite(base_rgba, overlay_img).convert("RGB")
-    return base_rgba.convert("RGB")
+    if canvas_result is not None and getattr(canvas_result, "image_data", None) is not None:
+        arr = np.clip(canvas_result.image_data, 0, 255).astype(np.uint8)
+        overlay = Image.fromarray(arr, mode="RGBA").resize(base_rgba.size, Image.Resampling.LANCZOS)
+        return prepare_image_for_gemini(Image.alpha_composite(base_rgba, overlay))
+    return prepare_image_for_gemini(base_rgba)
 
 
-def enregistrer_bilan(type_analyse: str, resume_ia: str) -> None:
-    st.session_state.suivi_gardiens.insert(
-        0,
-        {
-            "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "Gardien": gardien_nom.strip() or "Gardien_1",
-            "Catégorie": categorie_gk,
-            "Type": type_analyse,
-            "Notes éducateur": note_educateur.strip(),
-            "Bilan IA": resume_ia.strip(),
-        },
+def render_annotator(base_img: Image.Image, prefix: str, height: int = 360):
+    if not HAS_CANVAS or st_canvas is None:
+        st.image(base_img, use_container_width=True)
+        return None
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        mode = st.selectbox("Outil", ["line", "freedraw", "rect", "circle"], key=f"{prefix}_tool")
+    with c2:
+        color = st.color_picker("Couleur", "#00FF66", key=f"{prefix}_color")
+    with c3:
+        width = st.slider("Épaisseur", 1, 10, 3, key=f"{prefix}_w")
+    return st_canvas(
+        fill_color="rgba(0, 255, 102, 0.15)",
+        stroke_width=width,
+        stroke_color=color,
+        background_image=base_img,
+        update_streamlit=True,
+        height=height,
+        drawing_mode=mode,
+        key=f"{prefix}_canvas",
     )
 
 
-uploaded_file = st.file_uploader(
-    "Importer une vidéo de gardien de but", type=["mp4", "mov", "avi"]
-)
+def generer_synthese_ia(api_key: str, contexte: str, metrics: dict, images: list[Image.Image]) -> str:
+    if not HAS_GENAI or genai is None:
+        raise RuntimeError("Le paquet `google-genai` n'est pas installé.")
+    client = genai.Client(api_key=api_key.strip())
+    metrics_txt = (
+        f"Angle genoux moyen={metrics.get('angle_moy')}°, "
+        f"Gauche={metrics.get('angle_g')}°, Droite={metrics.get('angle_d')}°, "
+        f"Symétrie bassin={metrics.get('symetrie_pct')}%, Score bioméca={metrics.get('score_biomeca')}/100."
+        if metrics.get("detecte")
+        else "Squelette non détecté sur l'image (analyse visuelle uniquement)."
+    )
+    prompt = (
+        "Tu es entraîneur analyste gardien de but (Académie AGBB). "
+        "Règle stricte : n'invente aucun chiffre absent des mesures fournies.\n"
+        f"Contexte : {contexte}\n"
+        f"Mesures objectives : {metrics_txt}\n"
+        "Rédige un débriefing court et actionnable :\n"
+        "1. Point fort\n2. Priorité technique (1 seule)\n3. Exercice correctif (durée & consigne)."
+    )
+    resp = client.models.generate_content(
+        model=MODEL_ID,
+        contents=[prompt, *[prepare_image_for_gemini(im) for im in images]],
+    )
+    text = (getattr(resp, "text", None) or "").strip()
+    if not text:
+        raise RuntimeError("Réponse vide de Gemini.")
+    return text
 
-if uploaded_file is not None:
-    suffix = os.path.splitext(uploaded_file.name)[1] or ".mp4"
-    tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+
+def construire_rapport_html(gardien: str, records: list[dict]) -> str:
+    lignes = "\n".join(
+        f"<tr><td>{r['created_at']}</td><td>{r['atelier']}</td><td>{r['type_analyse']}</td>"
+        f"<td>{r['timestamps_sec']}</td><td>{r['angle_genoux_moy'] or '-'}°</td>"
+        f"<td>{r['score_biomeca'] or '-'}</td><td>{r['note_educateur']}/10</td>"
+        f"<td><pre style='white-space:pre-wrap;margin:0;font-family:inherit;'>{r['bilan_ia']}</pre></td></tr>"
+        for r in records
+    )
+    return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+    <title>Rapport AGBB — {gardien}</title>
+    <style>body{{font-family:Arial,sans-serif;margin:24px;color:#111}}table{{width:100%;border-collapse:collapse}}
+    th,td{{border:1px solid #ccc;padding:8px;vertical-align:top;font-size:12px}}th{{background:#0B1F3F;color:#fff}}</style>
+    </head><body><h1>AGBB PRO AI — Fiche Suivi : {gardien}</h1>
+    <p>Généré le {datetime.now().strftime('%d/%m/%Y %H:%M')} • Total bilans : {len(records)}</p>
+    <table><thead><tr><th>Date</th><th>Atelier</th><th>Type</th><th>Temps</th><th>Genoux</th><th>Score</th><th>Note</th><th>Débriefing</th></tr></thead>
+    <tbody>{lignes}</tbody></table></body></html>"""
+
+
+# ---------------------------------------------------------------------------
+# INTERFACE STREAMLIT
+# ---------------------------------------------------------------------------
+init_db()
+st.title("⚽ AGBB PRO AI — Analyste Vidéo & Biomécanique (100 % Local)")
+
+with st.sidebar:
+    st.header("Fiche Gardien & Séance")
+    gardien_nom = st.text_input("Nom du gardien", value="Gardien_1")
+    categorie_gk = st.selectbox("Catégorie", ["U11 / U13", "U15 / U17", "U18 / Seniors", "Élite"])
+    atelier = st.selectbox("Atelier", ["Plongeon", "1v1 / Fermeture", "Jeu au pied", "Appuis / Réaction"])
+    note_educateur = st.slider("Note éducateur (/10)", 1, 10, 7)
+    observations = st.text_area("Notes terrain", placeholder="Ex. : retard d'appuis sur frappe croisée...")
+
+    st.divider()
+    st.header("Option IA Gemini")
+    use_gemini = st.checkbox("Activer la synthèse Gemini", value=False)
+    api_key = ""
+    if use_gemini:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip() or st.text_input("Clé API Gemini", type="password")
+    st.caption(f"SQLite : `{DB_PATH}`")
+    st.caption(f"MediaPipe : {'OK' if HAS_MEDIAPIPE else 'Indisponible'} • ffmpeg : {'OK' if shutil.which('ffmpeg') else 'Optionnel'}")
+
+uploaded = st.file_uploader("Importer une vidéo (MP4, MOV, AVI)", type=["mp4", "mov", "avi"])
+
+raw_path: str | None = None
+norm_path: str | None = None
+total_frames, fps = 1, 30.0
+max_frame = 0
+
+if uploaded is not None:
+    suffix = Path(uploaded.name).suffix or ".mp4"
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
-        tmp_file.write(uploaded_file.read())
-        tmp_file.flush()
-        video_path = tmp_file.name
-        tmp_file.close()
+        tmp.write(uploaded.getvalue())
+        tmp.flush()
+        raw_path = tmp.name
+    finally:
+        tmp.close()
 
-        cap = cv2.VideoCapture(video_path)
-        total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-        fps = max(1.0, float(cap.get(cv2.CAP_PROP_FPS) or 25.0))
-        max_frame = total_frames - 1
+    norm_path = normaliser_video_local(raw_path)
+    total_frames, fps = get_video_meta(norm_path)
+    max_frame = max(0, total_frames - 1)
 
-        def get_frame(frame_num: int):
-            safe_idx = max(0, min(frame_num, max_frame))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, safe_idx)
-            ret, frame = cap.read()
-            if ret:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                return Image.fromarray(frame_rgb)
-            return None
+tab1, tab2, tab3 = st.tabs(["📌 Analyse & Biomécanique", "📊 Comparatif A/B", "📈 Dossier Gardiens & Export"])
 
-        tab1, tab2, tab3 = st.tabs(
-            [
-                "📌 Analyse Unique",
-                "📊 Mode Comparatif Côte à Côte",
-                "📈 Suivi Gardiens",
-            ]
-        )
+try:
+    with tab1:
+        if not norm_path:
+            st.info("Importe une vidéo pour démarrer l'analyse locale.")
+        else:
+            c_left, c_right = st.columns([1, 1])
+            with c_left:
+                st.video(norm_path)
+                if st.button("🎯 Détecter automatiquement la flexion max", key="auto_flex_btn"):
+                    with st.spinner("Scan MediaPipe en cours..."):
+                        st.session_state["suggested_frame"] = detecter_frame_flexion_max(norm_path)
+                default_f = int(st.session_state.get("suggested_frame", int(max_frame * 0.4)))
+                default_f = max(0, min(default_f, max_frame))
+                frame_sel = st.slider("Frame cible", 0, max_frame, default_f, key="t1_frame")
+                st.caption(f"Instant : {frame_sel / fps:.2f}s / {total_frames / fps:.2f}s")
 
-        # ---------------------------------------------------------
-        # ONGLET 1 : ANALYSE UNIQUE
-        # ---------------------------------------------------------
-        with tab1:
-            col1, col2 = st.columns([1, 1])
-
-            with col1:
-                st.subheader("🎥 Lecture de la vidéo")
-                st.video(video_path)
-
-                st.subheader("⏱️ Sélection des instants clés")
-                frame_1 = st.slider(
-                    "Moment 1 (Position initiale)", 0, max_frame, 0, key="t1_f1"
-                )
-                frame_2 = st.slider(
-                    "Moment 2 (Impulsion / Poussée)",
-                    0,
-                    max_frame,
-                    int(max_frame * 0.3),
-                    key="t1_f2",
-                )
-                frame_3 = st.slider(
-                    "Moment 3 (Prise de balle / Impact)",
-                    0,
-                    max_frame,
-                    int(max_frame * 0.6),
-                    key="t1_f3",
-                )
-
-            with col2:
-                st.subheader("🎨 Annotation & Analyse IA")
-                selected_frame = st.radio(
-                    "Sélectionner l'image à analyser :",
-                    [
-                        f"Moment 1 ({frame_1 / fps:.2f}s)",
-                        f"Moment 2 ({frame_2 / fps:.2f}s)",
-                        f"Moment 3 ({frame_3 / fps:.2f}s)",
-                    ],
-                    key="t1_radio",
-                )
-
-                if "Moment 1" in selected_frame:
-                    target_frame = frame_1
-                elif "Moment 2" in selected_frame:
-                    target_frame = frame_2
+            with c_right:
+                frame_img = extract_frame(norm_path, frame_sel)
+                if frame_img is None:
+                    st.warning("Impossible d'extraire cette image.")
                 else:
-                    target_frame = frame_3
+                    skel_img, metrics = analyser_biomecanique_image(frame_img)
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Angle genoux", f"{metrics['angle_moy']}°" if metrics["angle_moy"] else "N/A")
+                    m2.metric("Symétrie bassin", f"{metrics['symetrie_pct']}%" if metrics["symetrie_pct"] else "N/A")
+                    m3.metric("Score bioméca", f"{metrics['score_biomeca']}/100" if metrics["score_biomeca"] else "N/A")
 
-                img_single = get_frame(target_frame)
-                canvas_single = None
+                    show_skel = st.checkbox("Afficher le squelette MediaPipe sur le canevas", value=metrics["detecte"])
+                    base_for_canvas = skel_img if show_skel else frame_img
+                    canvas_res = render_annotator(base_for_canvas, "t1", height=350)
 
-                if img_single:
-                    drawing_mode_1 = st.selectbox(
-                        "Outil de dessin :",
-                        ["line", "freedraw", "rect", "circle"],
-                        key="t1_tool",
+                    if st.button("💾 Calculer & Enregistrer le bilan", type="primary", key="save_t1"):
+                        merged = merge_canvas_with_image(base_for_canvas, canvas_res)
+                        bilan_txt = (
+                            f"Mesures locales — Genoux G/D: {metrics['angle_g']}° / {metrics['angle_d']}° "
+                            f"(moy {metrics['angle_moy']}°), Symétrie: {metrics['symetrie_pct']}%, "
+                            f"Score: {metrics['score_biomeca']}/100."
+                        )
+                        if use_gemini:
+                            if not api_key:
+                                st.error("Clé API Gemini manquante.")
+                                st.stop()
+                            with st.spinner("Synthèse Gemini en cours..."):
+                                ctx = f"{gardien_nom} ({categorie_gk}), atelier {atelier}, vidéo {uploaded.name} @ {frame_sel/fps:.2f}s, note {note_educateur}/10, obs: {observations}"
+                                bilan_txt = generer_synthese_ia(api_key, ctx, metrics, [merged])
+
+                        enregistrer_analyse_complete(
+                            gardien_nom=gardien_nom,
+                            categorie=categorie_gk,
+                            atelier=atelier,
+                            source_video=uploaded.name,
+                            note_educateur=note_educateur,
+                            observations=observations,
+                            type_analyse="Analyse + Biomécanique",
+                            timestamps_sec=f"{frame_sel / fps:.2f}s",
+                            metrics=metrics,
+                            bilan_ia=bilan_txt,
+                        )
+                        st.success("Enregistré dans SQLite local.")
+                        st.markdown(bilan_txt)
+
+    with tab2:
+        if not norm_path:
+            st.info("Importe une vidéo pour comparer deux instants clés.")
+        else:
+            ca, cb = st.columns(2)
+            with ca:
+                fa = st.slider("Frame A (Début)", 0, max_frame, int(max_frame * 0.2), key="fa")
+            with cb:
+                fb = st.slider("Frame B (Impact)", 0, max_frame, int(max_frame * 0.6), key="fb")
+
+            img_a = extract_frame(norm_path, fa)
+            img_b = extract_frame(norm_path, fb)
+            if img_a and img_b:
+                sk_a, met_a = analyser_biomecanique_image(img_a)
+                sk_b, met_b = analyser_biomecanique_image(img_b)
+                lcol, rcol = st.columns(2)
+                with lcol:
+                    st.caption(f"A ({fa/fps:.2f}s) • Genoux: {met_a['angle_moy']}°")
+                    res_a = render_annotator(sk_a, "ca", height=320)
+                with rcol:
+                    st.caption(f"B ({fb/fps:.2f}s) • Genoux: {met_b['angle_moy']}°")
+                    res_b = render_annotator(sk_b, "cb", height=320)
+
+                if st.button("💾 Enregistrer le comparatif A/B", type="primary", key="save_t2"):
+                    ann_a = merge_canvas_with_image(sk_a, res_a)
+                    ann_b = merge_canvas_with_image(sk_b, res_b)
+                    avg_metrics = {
+                        "detecte": met_a["detecte"] or met_b["detecte"],
+                        "angle_g": met_a["angle_g"],
+                        "angle_d": met_b["angle_d"],
+                        "angle_moy": round(((met_a["angle_moy"] or 0) + (met_b["angle_moy"] or 0)) / 2, 1)
+                        if (met_a["angle_moy"] and met_b["angle_moy"])
+                        else (met_a["angle_moy"] or met_b["angle_moy"]),
+                        "symetrie_pct": met_b["symetrie_pct"] or met_a["symetrie_pct"],
+                        "score_biomeca": met_b["score_biomeca"] or met_a["score_biomeca"],
+                    }
+                    bilan_txt = f"Comparatif A ({fa/fps:.2f}s, {met_a['angle_moy']}°) -> B ({fb/fps:.2f}s, {met_b['angle_moy']}°)."
+                    if use_gemini:
+                        if not api_key:
+                            st.error("Clé API Gemini manquante.")
+                            st.stop()
+                        with st.spinner("Comparatif Gemini en cours..."):
+                            ctx = f"{gardien_nom} ({categorie_gk}), {atelier}, A={fa/fps:.2f}s, B={fb/fps:.2f}s, obs: {observations}"
+                            bilan_txt = generer_synthese_ia(api_key, ctx, avg_metrics, [ann_a, ann_b])
+                    enregistrer_analyse_complete(
+                        gardien_nom=gardien_nom,
+                        categorie=categorie_gk,
+                        atelier=atelier,
+                        source_video=uploaded.name,
+                        note_educateur=note_educateur,
+                        observations=observations,
+                        type_analyse="Comparatif A/B",
+                        timestamps_sec=f"{fa/fps:.2f}s -> {fb/fps:.2f}s",
+                        metrics=avg_metrics,
+                        bilan_ia=bilan_txt,
                     )
-                    stroke_color_1 = st.color_picker(
-                        "Couleur du tracé :", "#FF0000", key="t1_color"
-                    )
-                    stroke_width_1 = st.slider(
-                        "Épaisseur du trait :", 1, 10, 3, key="t1_width"
-                    )
+                    st.success("Comparatif enregistré dans SQLite local.")
+                    st.markdown(bilan_txt)
 
-                    canvas_single = st_canvas(
-                        fill_color="rgba(255, 165, 0, 0.25)",
-                        stroke_width=stroke_width_1,
-                        stroke_color=stroke_color_1,
-                        background_image=img_single,
-                        update_streamlit=True,
-                        height=400,
-                        drawing_mode=drawing_mode_1,
-                        key="canvas_single",
-                    )
+    with tab3:
+        gardiens_opts = ["Tous", *lister_gardiens()]
+        fc1, fc2 = st.columns([2, 2])
+        with fc1:
+            gk_sel = st.selectbox("Filtrer par gardien", gardiens_opts)
+        with fc2:
+            q_txt = st.text_input("Recherche", placeholder="plongeon, U15, appuis...")
 
-                st.markdown("---")
-                if st.button("🔍 Analyser cette posture avec Gemini", key="t1_btn"):
-                    if not api_key:
-                        st.error("Clé API introuvable. Indiquez-la dans la barre latérale.")
-                    elif not img_single:
-                        st.error("Impossible d'extraire l'image sélectionnée.")
-                    else:
-                        with st.spinner("Analyse de la posture en cours..."):
-                            try:
-                                annotated_img = merge_canvas_with_image(
-                                    img_single, canvas_single
-                                )
-                                client = genai.Client(api_key=api_key)
-                                prompt = (
-                                    f"Tu es un entraîneur des gardiens de but (Académie AGBB). "
-                                    f"Gardien : {gardien_nom} ({categorie_gk}). "
-                                    f"Notes éducateur : {note_educateur or 'Aucune'}. "
-                                    "Analyse cette image arrêtée (en tenant compte des tracés éventuels) "
-                                    "en 4 points concis :\n"
-                                    "1. Posture globale & alignement.\n"
-                                    "2. Appuis & orientation des jambes.\n"
-                                    "3. Mains & préparation à l'intervention.\n"
-                                    "4. Conseil prioritaire pour la prochaine séance."
-                                )
-                                response = client.models.generate_content(
-                                    model=MODEL_ID,
-                                    contents=[prompt, annotated_img],
-                                )
-                                bilan = response.text or "Réponse vide."
-                                st.markdown("### 📋 Retour de l'IA :")
-                                st.info(bilan)
-                                enregistrer_bilan("Analyse Unique", bilan)
-                                st.success("Bilan ajouté à l'onglet Suivi Gardiens.")
-                            except Exception as e:
-                                st.error(f"Erreur lors de l'analyse : {e}")
+        rows = charger_historique(gk_sel, q_txt)
+        if not rows:
+            st.info("Aucun enregistrement dans la base locale.")
+        else:
+            serie = [
+                {"Date": r["created_at"], "Score bioméca": r["score_biomeca"], "Note éducateur": r["note_educateur"]}
+                for r in reversed(rows)
+                if r["score_biomeca"] is not None
+            ]
+            if len(serie) >= 2:
+                st.line_chart(serie, x="Date", y=["Score bioméca", "Note éducateur"], height=220)
 
-        # ---------------------------------------------------------
-        # ONGLET 2 : MODE COMPARATIF CÔTE À CÔTE
-        # ---------------------------------------------------------
-        with tab2:
-            st.subheader("🎥 Sélection des deux moments à comparer")
-            st.video(video_path)
-
-            col_s1, col_s2 = st.columns(2)
-            with col_s1:
-                frame_a_idx = st.slider(
-                    "Moment A (Préparation)",
-                    0,
-                    max_frame,
-                    int(max_frame * 0.2),
-                    key="t2_fa",
-                )
-            with col_s2:
-                frame_b_idx = st.slider(
-                    "Moment B (Extension / Impact)",
-                    0,
-                    max_frame,
-                    int(max_frame * 0.6),
-                    key="t2_fb",
-                )
-
-            st.markdown("---")
-            col_opt1, col_opt2, col_opt3 = st.columns(3)
-            with col_opt1:
-                drawing_mode_2 = st.selectbox(
-                    "Outil de dessin :",
-                    ["line", "freedraw", "rect", "circle"],
-                    key="t2_tool",
-                )
-            with col_opt2:
-                stroke_color_2 = st.color_picker(
-                    "Couleur du tracé :", "#FF0000", key="t2_color"
-                )
-            with col_opt3:
-                stroke_width_2 = st.slider(
-                    "Épaisseur du trait :", 1, 10, 3, key="t2_width"
-                )
-
-            img_a = get_frame(frame_a_idx)
-            img_b = get_frame(frame_b_idx)
-            canvas_a = None
-            canvas_b = None
-
-            col_left, col_right = st.columns(2)
-            with col_left:
-                st.markdown(f"### 📍 Moment A ({frame_a_idx / fps:.2f}s)")
-                if img_a:
-                    canvas_a = st_canvas(
-                        fill_color="rgba(255, 165, 0, 0.25)",
-                        stroke_width=stroke_width_2,
-                        stroke_color=stroke_color_2,
-                        background_image=img_a,
-                        update_streamlit=True,
-                        height=350,
-                        drawing_mode=drawing_mode_2,
-                        key="canvas_a",
-                    )
-
-            with col_right:
-                st.markdown(f"### 📍 Moment B ({frame_b_idx / fps:.2f}s)")
-                if img_b:
-                    canvas_b = st_canvas(
-                        fill_color="rgba(255, 165, 0, 0.25)",
-                        stroke_width=stroke_width_2,
-                        stroke_color=stroke_color_2,
-                        background_image=img_b,
-                        update_streamlit=True,
-                        height=350,
-                        drawing_mode=drawing_mode_2,
-                        key="canvas_b",
-                    )
-
-            st.markdown("---")
-            if st.button("🔍 Comparer les 2 postures avec l'IA", key="t2_btn"):
-                if not api_key:
-                    st.error("Clé API introuvable. Indiquez-la dans la barre latérale.")
-                elif img_a and img_b:
-                    with st.spinner("Analyse comparative en cours..."):
-                        try:
-                            annot_a = merge_canvas_with_image(img_a, canvas_a)
-                            annot_b = merge_canvas_with_image(img_b, canvas_b)
-                            client = genai.Client(api_key=api_key)
-                            prompt = (
-                                f"Tu es un entraîneur des gardiens de but (Académie AGBB). "
-                                f"Gardien : {gardien_nom} ({categorie_gk}). "
-                                f"Notes éducateur : {note_educateur or 'Aucune'}. "
-                                "Compare Image A (début) et Image B (impact/extension) en 3 axes :\n"
-                                "1. Transfert de masse & appuis.\n"
-                                "2. Haut du corps & mains.\n"
-                                "3. Axe d'amélioration prioritaire."
-                            )
-                            response = client.models.generate_content(
-                                model=MODEL_ID,
-                                contents=[prompt, annot_a, annot_b],
-                            )
-                            bilan = response.text or "Réponse vide."
-                            st.markdown("### 📋 Bilan de l'IA :")
-                            st.info(bilan)
-                            enregistrer_bilan("Comparatif A/B", bilan)
-                            st.success("Bilan ajouté à l'onglet Suivi Gardiens.")
-                        except Exception as e:
-                            st.error(f"Erreur lors de l'analyse : {e}")
-
-        # ---------------------------------------------------------
-        # ONGLET 3 : SUIVI DES GARDIENS
-        # ---------------------------------------------------------
-        with tab3:
-            st.subheader("📈 Historique de la session")
-            records = st.session_state.suivi_gardiens
-            if not records:
-                st.info("Aucun bilan enregistré pour l'instant.")
-            else:
-                st.dataframe(records, use_container_width=True)
-
+            ec1, ec2 = st.columns(2)
+            with ec1:
                 buf = io.StringIO()
-                writer = csv.DictWriter(buf, fieldnames=list(records[0].keys()))
+                writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
                 writer.writeheader()
-                writer.writerows(records)
+                writer.writerows(rows)
                 st.download_button(
-                    "📥 Exporter le suivi (CSV)",
+                    "📥 Export CSV",
                     data=buf.getvalue().encode("utf-8-sig"),
-                    file_name=f"suivi_gardiens_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                    file_name=f"agbb_local_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
                     mime="text/csv",
                 )
+            with ec2:
+                rapport_html = construire_rapport_html(gk_sel, rows)
+                st.download_button(
+                    "📄 Export Fiche HTML (imprimable PDF)",
+                    data=rapport_html.encode("utf-8"),
+                    file_name=f"fiche_{gk_sel}_{datetime.now().strftime('%Y%m%d')}.html",
+                    mime="text/html",
+                )
 
-        cap.release()
-    finally:
-        if os.path.exists(video_path):
+            for r in rows:
+                header = (
+                    f"{r['gardien']} • {r['atelier']} • {r['type_analyse']} "
+                    f"• Score {r['score_biomeca'] or '-'} • {r['created_at']}"
+                )
+                with st.expander(header):
+                    st.caption(f"Vidéo: `{r['source_video']}` | Temps: `{r['timestamps_sec']}` | Note: {r['note_educateur']}/10")
+                    if r["observations"]:
+                        st.write(f"**Observations :** {r['observations']}")
+                    st.markdown(r["bilan_ia"])
+                    if st.button("🗑️ Supprimer", key=f"del_clip_{r['clip_id']}"):
+                        supprimer_clip(r["clip_id"])
+                        st.rerun()
+finally:
+    for p in (norm_path, raw_path):
+        if p and os.path.exists(p):
             try:
-                os.remove(video_path)
+                os.remove(p)
             except OSError:
                 pass
