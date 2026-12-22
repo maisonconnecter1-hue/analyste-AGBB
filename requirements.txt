@@ -1,5 +1,6 @@
 streamlit
 opencv-python-headless
-pillow
+numpy
+Pillow
 streamlit-drawable-canvas
 google-genai
