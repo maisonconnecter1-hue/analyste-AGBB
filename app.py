@@ -1,4 +1,6 @@
+import base64
 import csv
+import html
 import io
 import os
 import shutil
@@ -8,14 +10,36 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-import cv2
 import numpy as np
 import streamlit as st
 from PIL import Image
 
+# Shim de compatibilité pour streamlit-drawable-canvas sur Streamlit >= 1.40
+try:
+    import streamlit.elements.image as _st_img
+
+    if not hasattr(_st_img, "image_to_url"):
+        def _image_to_url(image, width, clamp, channels, output_format, image_id):
+            pil_img = image.convert("RGB") if isinstance(image, Image.Image) else Image.fromarray(image).convert("RGB")
+            buf = io.BytesIO()
+            fmt = "JPEG" if str(output_format).upper() in ("JPEG", "JPG") else "PNG"
+            pil_img.save(buf, format=fmt)
+            mime = "image/jpeg" if fmt == "JPEG" else "image/png"
+            return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        _st_img.image_to_url = _image_to_url
+except Exception:
+    pass
+
+try:
+    import cv2
+    HAS_CV2 = True
+except Exception:
+    cv2 = None
+    HAS_CV2 = False
+
 try:
     from streamlit_drawable_canvas import st_canvas
-
     HAS_CANVAS = True
 except Exception:
     st_canvas = None
@@ -23,15 +47,13 @@ except Exception:
 
 try:
     import mediapipe as mp
-
-    HAS_MEDIAPIPE = True
+    HAS_MEDIAPIPE = hasattr(mp, "solutions") and hasattr(mp.solutions, "pose")
 except Exception:
     mp = None
     HAS_MEDIAPIPE = False
 
 try:
     from google import genai
-
     HAS_GENAI = True
 except Exception:
     genai = None
@@ -42,15 +64,23 @@ DATA_DIR = Path(os.environ.get("AGBB_DATA_DIR", Path(__file__).resolve().parent 
 DB_PATH = DATA_DIR / "agbb_pro_local.sqlite"
 MAX_IMAGE_SIDE = 1280
 
+CONTROLES_GARDIEN = [
+    "Plongeon",
+    "Prise de balle",
+    "Appuis / Réaction",
+    "1v1 / Fermeture",
+    "Jeu au pied",
+]
+
 st.set_page_config(
-    page_title="AGBB PRO AI — Analyste Local Gardien",
+    page_title="AGBB PRO AI — Contrôle Multi-Domaines",
     page_icon="⚽",
     layout="wide",
 )
 
 
 # ---------------------------------------------------------------------------
-# BASE DE DONNÉES SQLITE LOCALE (GARDIENS / SÉANCES / CLIPS)
+# BASE DE DONNÉES SQLITE (GARDIENS / SÉANCES / CLIPS)
 # ---------------------------------------------------------------------------
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -100,7 +130,7 @@ def init_db() -> None:
         conn.commit()
 
 
-def upsert_gardien(nom: str, categorie: str) -> int:
+def upsert_gardien(nom: str, categorie: str = "Multi-domaines") -> int:
     init_db()
     clean_nom = (nom or "Gardien_1").strip()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -120,7 +150,6 @@ def upsert_gardien(nom: str, categorie: str) -> int:
 
 def enregistrer_analyse_complete(
     gardien_nom: str,
-    categorie: str,
     atelier: str,
     source_video: str,
     note_educateur: int,
@@ -130,7 +159,7 @@ def enregistrer_analyse_complete(
     metrics: dict,
     bilan_ia: str,
 ) -> None:
-    gardien_id = upsert_gardien(gardien_nom, categorie)
+    gardien_id = upsert_gardien(gardien_nom, "Multi-domaines")
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
@@ -215,10 +244,9 @@ def supprimer_clip(clip_id: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# PRÉ-TRAITEMENT VIDÉO (FFMPEG + OPENCV) & BIOMÉCANIQUE (MEDIAPIPE)
+# PRÉ-TRAITEMENT VIDÉO & BIOMÉCANIQUE MULTI-DOMAINES
 # ---------------------------------------------------------------------------
 def normaliser_video_local(src_path: str) -> str:
-    """Normalise rotation/FPS via ffmpeg si disponible pour éviter les décalages mobiles."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return src_path
@@ -255,6 +283,8 @@ def normaliser_video_local(src_path: str) -> str:
 
 
 def get_video_meta(video_path: str) -> tuple[int, float]:
+    if not HAS_CV2 or cv2 is None:
+        return 1, 30.0
     cap = cv2.VideoCapture(video_path)
     try:
         total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
@@ -267,6 +297,8 @@ def get_video_meta(video_path: str) -> tuple[int, float]:
 
 
 def extract_frame(video_path: str, frame_idx: int) -> Image.Image | None:
+    if not HAS_CV2 or cv2 is None:
+        return None
     cap = cv2.VideoCapture(video_path)
     try:
         total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
@@ -289,9 +321,8 @@ def _angle_3pts(a, b, c) -> float:
 
 
 def analyser_biomecanique_image(img: Image.Image) -> tuple[Image.Image, dict]:
-    """Calcule angles genoux, symétrie d'appuis et score déterministe (sans LLM)."""
+    """Calcule angles genoux, alignement des mains, symétrie d'appuis et score."""
     rgb = np.array(img.convert("RGB"))
-    h, w, _ = rgb.shape
     metrics = {
         "detecte": False,
         "angle_g": None,
@@ -299,6 +330,7 @@ def analyser_biomecanique_image(img: Image.Image) -> tuple[Image.Image, dict]:
         "angle_moy": None,
         "symetrie_pct": None,
         "score_biomeca": None,
+        "alignement_mains_pct": None,
     }
     if not HAS_MEDIAPIPE or mp is None:
         return img.convert("RGB"), metrics
@@ -329,7 +361,9 @@ def analyser_biomecanique_image(img: Image.Image) -> tuple[Image.Image, dict]:
     ecart_hanches_y = abs(lm[23].y - lm[24].y)
     symetrie_pct = round(max(0.0, min(100.0, (1.0 - ecart_hanches_y * 4.0) * 100.0)), 1)
 
-    # Score déterministe : flexion cible autour de 125°-145° + symétrie du bassin
+    ecart_mains = float(np.hypot(lm[15].x - lm[16].x, lm[15].y - lm[16].y))
+    align_mains = round(max(0.0, min(100.0, (1.0 - ecart_mains * 2.5) * 100.0)), 1)
+
     ecart_cible = abs(angle_moy - 135.0)
     score_flex = max(0.0, 100.0 - ecart_cible * 1.6)
     score_biomeca = round(0.65 * score_flex + 0.35 * symetrie_pct, 1)
@@ -341,13 +375,58 @@ def analyser_biomecanique_image(img: Image.Image) -> tuple[Image.Image, dict]:
         "angle_moy": angle_moy,
         "symetrie_pct": symetrie_pct,
         "score_biomeca": score_biomeca,
+        "alignement_mains_pct": align_mains,
     }
     return Image.fromarray(annotated), metrics
 
 
+def evaluer_controles_multi_domaines(metrics: dict) -> list[dict]:
+    """Évalue automatiquement tous les domaines techniques du gardien."""
+    if not metrics.get("detecte"):
+        return [
+            {"Domaine": d, "Statut": "N/A", "Indicateur": "Squelette non visible sur cette frame"}
+            for d in CONTROLES_GARDIEN
+        ]
+
+    am = metrics.get("angle_moy")
+    sym = metrics.get("symetrie_pct")
+    mains = metrics.get("alignement_mains_pct")
+
+    return [
+        {
+            "Domaine": "Plongeon",
+            "Statut": "OK" if (am is not None and 105.0 <= am <= 155.0) else "À surveiller",
+            "Indicateur": f"Flexion genoux moy. {am}°",
+        },
+        {
+            "Domaine": "Prise de balle",
+            "Statut": "OK" if (mains is not None and mains >= 60.0) else "À surveiller",
+            "Indicateur": f"Proximité/alignement mains {mains}%",
+        },
+        {
+            "Domaine": "Appuis / Réaction",
+            "Statut": "OK" if (sym is not None and sym >= 75.0) else "À surveiller",
+            "Indicateur": f"Symétrie bassin {sym}%",
+        },
+        {
+            "Domaine": "1v1 / Fermeture",
+            "Statut": "OK" if (am is not None and sym is not None and am <= 145.0 and sym >= 65.0) else "À surveiller",
+            "Indicateur": f"Genoux {am}° • Symétrie {sym}%",
+        },
+        {
+            "Domaine": "Jeu au pied",
+            "Statut": "OK" if (sym is not None and sym >= 70.0) else "À surveiller",
+            "Indicateur": f"Stabilité bassin {sym}%",
+        },
+    ]
+
+
+def formater_controles_texte(controles: list[dict]) -> str:
+    return " | ".join(f"{c['Domaine']}: {c['Statut']} ({c['Indicateur']})" for c in controles)
+
+
 def detecter_frame_flexion_max(video_path: str, sample_step: int = 3) -> int:
-    """Balaye la vidéo pour proposer l'instant de flexion maximale."""
-    if not HAS_MEDIAPIPE or mp is None:
+    if not HAS_MEDIAPIPE or mp is None or not HAS_CV2 or cv2 is None:
         total, _ = get_video_meta(video_path)
         return int(total * 0.4)
 
@@ -378,7 +457,7 @@ def detecter_frame_flexion_max(video_path: str, sample_step: int = 3) -> int:
 
 
 # ---------------------------------------------------------------------------
-# ANNOTATION & APPEL GEMINI (ANCRÉ AUX MÉTRIQUES)
+# ANNOTATION & SYNTHÈSE GEMINI
 # ---------------------------------------------------------------------------
 def prepare_image_for_gemini(img: Image.Image) -> Image.Image:
     rgb = img.convert("RGB")
@@ -410,35 +489,42 @@ def render_annotator(base_img: Image.Image, prefix: str, height: int = 360):
         color = st.color_picker("Couleur", "#00FF66", key=f"{prefix}_color")
     with c3:
         width = st.slider("Épaisseur", 1, 10, 3, key=f"{prefix}_w")
-    return st_canvas(
-        fill_color="rgba(0, 255, 102, 0.15)",
-        stroke_width=width,
-        stroke_color=color,
-        background_image=base_img,
-        update_streamlit=True,
-        height=height,
-        drawing_mode=mode,
-        key=f"{prefix}_canvas",
-    )
+    try:
+        return st_canvas(
+            fill_color="rgba(0, 255, 102, 0.15)",
+            stroke_width=width,
+            stroke_color=color,
+            background_image=base_img,
+            update_streamlit=True,
+            height=height,
+            drawing_mode=mode,
+            key=f"{prefix}_canvas",
+        )
+    except Exception:
+        st.image(base_img, use_container_width=True)
+        return None
 
 
-def generer_synthese_ia(api_key: str, contexte: str, metrics: dict, images: list[Image.Image]) -> str:
+def generer_synthese_ia(api_key: str, contexte: str, metrics: dict, controles: list[dict], images: list[Image.Image]) -> str:
     if not HAS_GENAI or genai is None:
         raise RuntimeError("Le paquet `google-genai` n'est pas installé.")
     client = genai.Client(api_key=api_key.strip())
     metrics_txt = (
         f"Angle genoux moyen={metrics.get('angle_moy')}°, "
         f"Gauche={metrics.get('angle_g')}°, Droite={metrics.get('angle_d')}°, "
+        f"Mains={metrics.get('alignement_mains_pct')}%, "
         f"Symétrie bassin={metrics.get('symetrie_pct')}%, Score bioméca={metrics.get('score_biomeca')}/100."
         if metrics.get("detecte")
         else "Squelette non détecté sur l'image (analyse visuelle uniquement)."
     )
+    ctrl_txt = formater_controles_texte(controles)
     prompt = (
         "Tu es entraîneur analyste gardien de but (Académie AGBB). "
         "Règle stricte : n'invente aucun chiffre absent des mesures fournies.\n"
         f"Contexte : {contexte}\n"
         f"Mesures objectives : {metrics_txt}\n"
-        "Rédige un débriefing court et actionnable :\n"
+        f"Contrôles multi-domaines : {ctrl_txt}\n"
+        "Rédige un débriefing court couvrant Plongeon, Prise de balle, Appuis, 1v1 et Jeu au pied :\n"
         "1. Point fort\n2. Priorité technique (1 seule)\n3. Exercice correctif (durée & consigne)."
     )
     resp = client.models.generate_content(
@@ -452,20 +538,21 @@ def generer_synthese_ia(api_key: str, contexte: str, metrics: dict, images: list
 
 
 def construire_rapport_html(gardien: str, records: list[dict]) -> str:
+    g_esc = html.escape(gardien)
     lignes = "\n".join(
-        f"<tr><td>{r['created_at']}</td><td>{r['atelier']}</td><td>{r['type_analyse']}</td>"
-        f"<td>{r['timestamps_sec']}</td><td>{r['angle_genoux_moy'] or '-'}°</td>"
-        f"<td>{r['score_biomeca'] or '-'}</td><td>{r['note_educateur']}/10</td>"
-        f"<td><pre style='white-space:pre-wrap;margin:0;font-family:inherit;'>{r['bilan_ia']}</pre></td></tr>"
+        f"<tr><td>{html.escape(str(r['created_at']))}</td><td>{html.escape(str(r['atelier']))}</td>"
+        f"<td>{html.escape(str(r['type_analyse']))}</td><td>{html.escape(str(r['timestamps_sec']))}</td>"
+        f"<td>{r['angle_genoux_moy'] or '-'}°</td><td>{r['score_biomeca'] or '-'}</td><td>{r['note_educateur']}/10</td>"
+        f"<td><pre style='white-space:pre-wrap;margin:0;font-family:inherit;'>{html.escape(str(r['bilan_ia']))}</pre></td></tr>"
         for r in records
     )
     return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
-    <title>Rapport AGBB — {gardien}</title>
+    <title>Rapport AGBB — {g_esc}</title>
     <style>body{{font-family:Arial,sans-serif;margin:24px;color:#111}}table{{width:100%;border-collapse:collapse}}
     th,td{{border:1px solid #ccc;padding:8px;vertical-align:top;font-size:12px}}th{{background:#0B1F3F;color:#fff}}</style>
-    </head><body><h1>AGBB PRO AI — Fiche Suivi : {gardien}</h1>
+    </head><body><h1>AGBB PRO AI — Fiche Suivi : {g_esc}</h1>
     <p>Généré le {datetime.now().strftime('%d/%m/%Y %H:%M')} • Total bilans : {len(records)}</p>
-    <table><thead><tr><th>Date</th><th>Atelier</th><th>Type</th><th>Temps</th><th>Genoux</th><th>Score</th><th>Note</th><th>Débriefing</th></tr></thead>
+    <table><thead><tr><th>Date</th><th>Périmètre</th><th>Type</th><th>Temps</th><th>Genoux</th><th>Score</th><th>Note</th><th>Débriefing</th></tr></thead>
     <tbody>{lignes}</tbody></table></body></html>"""
 
 
@@ -473,13 +560,15 @@ def construire_rapport_html(gardien: str, records: list[dict]) -> str:
 # INTERFACE STREAMLIT
 # ---------------------------------------------------------------------------
 init_db()
-st.title("⚽ AGBB PRO AI — Analyste Vidéo & Biomécanique (100 % Local)")
+st.title("⚽ AGBB PRO AI — Contrôle Complet Multi-Domaines")
+
+if not HAS_CV2:
+    st.warning("OpenCV (`cv2`) est indisponible dans cet environnement (vérifie `packages.txt` sur Cloud).")
 
 with st.sidebar:
     st.header("Fiche Gardien & Séance")
     gardien_nom = st.text_input("Nom du gardien", value="Gardien_1")
-    categorie_gk = st.selectbox("Catégorie", ["U11 / U13", "U15 / U17", "U18 / Seniors", "Élite"])
-    atelier = st.selectbox("Atelier", ["Plongeon", "1v1 / Fermeture", "Jeu au pied", "Appuis / Réaction"])
+    st.caption("Contrôle automatique : Plongeon • Prise de balle • Appuis • 1v1 • Jeu au pied")
     note_educateur = st.slider("Note éducateur (/10)", 1, 10, 7)
     observations = st.text_area("Notes terrain", placeholder="Ex. : retard d'appuis sur frappe croisée...")
 
@@ -488,7 +577,13 @@ with st.sidebar:
     use_gemini = st.checkbox("Activer la synthèse Gemini", value=False)
     api_key = ""
     if use_gemini:
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip() or st.text_input("Clé API Gemini", type="password")
+        secret_key = ""
+        try:
+            secret_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        except Exception:
+            pass
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip() or secret_key or st.text_input("Clé API Gemini", type="password")
+
     st.caption(f"SQLite : `{DB_PATH}`")
     st.caption(f"MediaPipe : {'OK' if HAS_MEDIAPIPE else 'Indisponible'} • ffmpeg : {'OK' if shutil.which('ffmpeg') else 'Optionnel'}")
 
@@ -513,22 +608,28 @@ if uploaded is not None:
     total_frames, fps = get_video_meta(norm_path)
     max_frame = max(0, total_frames - 1)
 
-tab1, tab2, tab3 = st.tabs(["📌 Analyse & Biomécanique", "📊 Comparatif A/B", "📈 Dossier Gardiens & Export"])
+tab1, tab2, tab3 = st.tabs(["📌 Analyse Multi-Domaines", "📊 Comparatif A/B", "📈 Dossier Gardiens & Export"])
 
 try:
     with tab1:
         if not norm_path:
-            st.info("Importe une vidéo pour démarrer l'analyse locale.")
+            st.info("Importe une vidéo pour démarrer le contrôle multi-domaines.")
+        elif not HAS_CV2:
+            st.error("Extraction d'images impossible sans OpenCV (`cv2`).")
         else:
             c_left, c_right = st.columns([1, 1])
             with c_left:
                 st.video(norm_path)
-                if st.button("🎯 Détecter automatiquement la flexion max", key="auto_flex_btn"):
-                    with st.spinner("Scan MediaPipe en cours..."):
-                        st.session_state["suggested_frame"] = detecter_frame_flexion_max(norm_path)
-                default_f = int(st.session_state.get("suggested_frame", int(max_frame * 0.4)))
-                default_f = max(0, min(default_f, max_frame))
-                frame_sel = st.slider("Frame cible", 0, max_frame, default_f, key="t1_frame")
+                if max_frame <= 0:
+                    st.warning("Impossible de lire plusieurs frames sur cette vidéo (frame 0 utilisée).")
+                    frame_sel = 0
+                else:
+                    if st.button("🎯 Détecter automatiquement la flexion max", key="auto_flex_btn"):
+                        with st.spinner("Scan MediaPipe en cours..."):
+                            st.session_state["suggested_frame"] = detecter_frame_flexion_max(norm_path)
+                    default_f = int(st.session_state.get("suggested_frame", int(max_frame * 0.4)))
+                    default_f = max(0, min(default_f, max_frame))
+                    frame_sel = st.slider("Frame cible", 0, max_frame, default_f, key="t1_frame")
                 st.caption(f"Instant : {frame_sel / fps:.2f}s / {total_frames / fps:.2f}s")
 
             with c_right:
@@ -537,48 +638,52 @@ try:
                     st.warning("Impossible d'extraire cette image.")
                 else:
                     skel_img, metrics = analyser_biomecanique_image(frame_img)
-                    m1, m2, m3 = st.columns(3)
-                    m1.metric("Angle genoux", f"{metrics['angle_moy']}°" if metrics["angle_moy"] else "N/A")
-                    m2.metric("Symétrie bassin", f"{metrics['symetrie_pct']}%" if metrics["symetrie_pct"] else "N/A")
-                    m3.metric("Score bioméca", f"{metrics['score_biomeca']}/100" if metrics["score_biomeca"] else "N/A")
+                    controles = evaluer_controles_multi_domaines(metrics)
+
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Genoux", f"{metrics['angle_moy']}°" if metrics["angle_moy"] else "N/A")
+                    m2.metric("Mains", f"{metrics['alignement_mains_pct']}%" if metrics["alignement_mains_pct"] is not None else "N/A")
+                    m3.metric("Symétrie", f"{metrics['symetrie_pct']}%" if metrics["symetrie_pct"] is not None else "N/A")
+                    m4.metric("Score", f"{metrics['score_biomeca']}/100" if metrics["score_biomeca"] is not None else "N/A")
+
+                    st.dataframe(controles, use_container_width=True, hide_index=True)
 
                     show_skel = st.checkbox("Afficher le squelette MediaPipe sur le canevas", value=metrics["detecte"])
                     base_for_canvas = skel_img if show_skel else frame_img
                     canvas_res = render_annotator(base_for_canvas, "t1", height=350)
 
-                    if st.button("💾 Calculer & Enregistrer le bilan", type="primary", key="save_t1"):
+                    if st.button("💾 Enregistrer le contrôle complet", type="primary", key="save_t1"):
                         merged = merge_canvas_with_image(base_for_canvas, canvas_res)
-                        bilan_txt = (
-                            f"Mesures locales — Genoux G/D: {metrics['angle_g']}° / {metrics['angle_d']}° "
-                            f"(moy {metrics['angle_moy']}°), Symétrie: {metrics['symetrie_pct']}%, "
-                            f"Score: {metrics['score_biomeca']}/100."
-                        )
+                        bilan_txt = formater_controles_texte(controles)
                         if use_gemini:
                             if not api_key:
                                 st.error("Clé API Gemini manquante.")
                                 st.stop()
                             with st.spinner("Synthèse Gemini en cours..."):
-                                ctx = f"{gardien_nom} ({categorie_gk}), atelier {atelier}, vidéo {uploaded.name} @ {frame_sel/fps:.2f}s, note {note_educateur}/10, obs: {observations}"
-                                bilan_txt = generer_synthese_ia(api_key, ctx, metrics, [merged])
+                                ctx = f"{gardien_nom}, contrôle complet, vidéo {uploaded.name} @ {frame_sel/fps:.2f}s, note {note_educateur}/10, obs: {observations}"
+                                bilan_txt = generer_synthese_ia(api_key, ctx, metrics, controles, [merged])
 
                         enregistrer_analyse_complete(
                             gardien_nom=gardien_nom,
-                            categorie=categorie_gk,
-                            atelier=atelier,
+                            atelier="Tous domaines",
                             source_video=uploaded.name,
                             note_educateur=note_educateur,
                             observations=observations,
-                            type_analyse="Analyse + Biomécanique",
+                            type_analyse="Contrôle multi-domaines",
                             timestamps_sec=f"{frame_sel / fps:.2f}s",
                             metrics=metrics,
                             bilan_ia=bilan_txt,
                         )
-                        st.success("Enregistré dans SQLite local.")
+                        st.success("Contrôle enregistré dans SQLite.")
                         st.markdown(bilan_txt)
 
     with tab2:
         if not norm_path:
             st.info("Importe une vidéo pour comparer deux instants clés.")
+        elif not HAS_CV2:
+            st.error("Extraction d'images impossible sans OpenCV (`cv2`).")
+        elif max_frame <= 0:
+            st.warning("Cette vidéo ne contient qu'une seule frame exploitable pour le comparatif A/B.")
         else:
             ca, cb = st.columns(2)
             with ca:
@@ -611,88 +716,4 @@ try:
                         else (met_a["angle_moy"] or met_b["angle_moy"]),
                         "symetrie_pct": met_b["symetrie_pct"] or met_a["symetrie_pct"],
                         "score_biomeca": met_b["score_biomeca"] or met_a["score_biomeca"],
-                    }
-                    bilan_txt = f"Comparatif A ({fa/fps:.2f}s, {met_a['angle_moy']}°) -> B ({fb/fps:.2f}s, {met_b['angle_moy']}°)."
-                    if use_gemini:
-                        if not api_key:
-                            st.error("Clé API Gemini manquante.")
-                            st.stop()
-                        with st.spinner("Comparatif Gemini en cours..."):
-                            ctx = f"{gardien_nom} ({categorie_gk}), {atelier}, A={fa/fps:.2f}s, B={fb/fps:.2f}s, obs: {observations}"
-                            bilan_txt = generer_synthese_ia(api_key, ctx, avg_metrics, [ann_a, ann_b])
-                    enregistrer_analyse_complete(
-                        gardien_nom=gardien_nom,
-                        categorie=categorie_gk,
-                        atelier=atelier,
-                        source_video=uploaded.name,
-                        note_educateur=note_educateur,
-                        observations=observations,
-                        type_analyse="Comparatif A/B",
-                        timestamps_sec=f"{fa/fps:.2f}s -> {fb/fps:.2f}s",
-                        metrics=avg_metrics,
-                        bilan_ia=bilan_txt,
-                    )
-                    st.success("Comparatif enregistré dans SQLite local.")
-                    st.markdown(bilan_txt)
-
-    with tab3:
-        gardiens_opts = ["Tous", *lister_gardiens()]
-        fc1, fc2 = st.columns([2, 2])
-        with fc1:
-            gk_sel = st.selectbox("Filtrer par gardien", gardiens_opts)
-        with fc2:
-            q_txt = st.text_input("Recherche", placeholder="plongeon, U15, appuis...")
-
-        rows = charger_historique(gk_sel, q_txt)
-        if not rows:
-            st.info("Aucun enregistrement dans la base locale.")
-        else:
-            serie = [
-                {"Date": r["created_at"], "Score bioméca": r["score_biomeca"], "Note éducateur": r["note_educateur"]}
-                for r in reversed(rows)
-                if r["score_biomeca"] is not None
-            ]
-            if len(serie) >= 2:
-                st.line_chart(serie, x="Date", y=["Score bioméca", "Note éducateur"], height=220)
-
-            ec1, ec2 = st.columns(2)
-            with ec1:
-                buf = io.StringIO()
-                writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
-                writer.writeheader()
-                writer.writerows(rows)
-                st.download_button(
-                    "📥 Export CSV",
-                    data=buf.getvalue().encode("utf-8-sig"),
-                    file_name=f"agbb_local_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-                    mime="text/csv",
-                )
-            with ec2:
-                rapport_html = construire_rapport_html(gk_sel, rows)
-                st.download_button(
-                    "📄 Export Fiche HTML (imprimable PDF)",
-                    data=rapport_html.encode("utf-8"),
-                    file_name=f"fiche_{gk_sel}_{datetime.now().strftime('%Y%m%d')}.html",
-                    mime="text/html",
-                )
-
-            for r in rows:
-                header = (
-                    f"{r['gardien']} • {r['atelier']} • {r['type_analyse']} "
-                    f"• Score {r['score_biomeca'] or '-'} • {r['created_at']}"
-                )
-                with st.expander(header):
-                    st.caption(f"Vidéo: `{r['source_video']}` | Temps: `{r['timestamps_sec']}` | Note: {r['note_educateur']}/10")
-                    if r["observations"]:
-                        st.write(f"**Observations :** {r['observations']}")
-                    st.markdown(r["bilan_ia"])
-                    if st.button("🗑️ Supprimer", key=f"del_clip_{r['clip_id']}"):
-                        supprimer_clip(r["clip_id"])
-                        st.rerun()
-finally:
-    for p in (norm_path, raw_path):
-        if p and os.path.exists(p):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+                        "alignement_mains_pct": met_b["alignement_mains_pct"] or met_a
